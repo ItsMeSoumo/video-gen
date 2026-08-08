@@ -1,0 +1,22 @@
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model Project {
+  id              String   @id @default(cuid())
+  topic           String
+  style           String   @default("Stickman Explainer")
+  title           String
+  fullNarration   String
+  scenesJson      String   // JSON serialized array of Scene objects
+  timestampsJson  String   @default("[]") // JSON serialized array of WordTimestamp objects
+  audioBase64     String?  // Optional audio file base64 or storage path
+  status          String   @default("COMPLETED")
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+}
