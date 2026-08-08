@@ -14,6 +14,20 @@ export function formatAssTime(seconds: number): string {
   return `${hStr}:${mStr}:${sStr}.${csStr}`;
 }
 
+export function getWordTimeSec(w: any, field: 'start' | 'end'): number {
+  if (!w) return 0;
+  if (field === 'start') {
+    if (typeof w.start_seconds === 'number') return w.start_seconds;
+    if (typeof w.start_ms === 'number') return w.start_ms / 1000;
+    if (typeof w.start === 'number') return w.start > 1000 ? w.start / 1000 : w.start;
+  } else {
+    if (typeof w.end_seconds === 'number') return w.end_seconds;
+    if (typeof w.end_ms === 'number') return w.end_ms / 1000;
+    if (typeof w.end === 'number') return w.end > 1000 ? w.end / 1000 : w.end;
+  }
+  return 0;
+}
+
 export function generateAssSubtitleFile(
   wordTimestamps: WordTimestampItem[],
   styleConfig: SubtitleStyleConfig = {},
@@ -60,8 +74,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
     for (let idx = 0; idx < block.length; idx++) {
       const activeWord = block[idx];
-      const wordStart = activeWord.start_seconds ?? activeWord.start ?? 0;
-      const wordEnd = activeWord.end_seconds ?? activeWord.end ?? 0;
+      const wordStart = getWordTimeSec(activeWord, 'start');
+      const wordEnd = getWordTimeSec(activeWord, 'end');
 
       if (wordEnd <= wordStart) continue;
 

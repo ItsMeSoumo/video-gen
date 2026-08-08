@@ -32,7 +32,9 @@ import {
   Timer,
   Clapperboard,
   CheckCircle2,
-  AlertCircle
+  AlertCircle,
+  Trash2,
+  RotateCcw
 } from 'lucide-react';
 import { ProjectPackage, Scene } from '@/types/video';
 
@@ -286,11 +288,11 @@ export default function Home() {
           });
           return { ...prev, scenes: updatedScenes };
         });
-        alert(`AI matched and assigned ${data.matches.length} images to your video scenes successfully!`);
+        alert(`Successfully assigned ${data.matches.length} images to your video scenes using the numbering system!`);
       }
     } catch (err: any) {
       console.error(err);
-      alert(`Batch AI Matcher Error: ${err.message || 'Image matching failed'}`);
+      alert(`Batch Matcher Error: ${err.message || 'Image matching failed'}`);
     } finally {
       setIsMatchingImages(false);
     }
@@ -509,6 +511,13 @@ export default function Home() {
     document.body.removeChild(link);
   };
 
+  const handleDiscardRenderedVideo = () => {
+    if (confirm('Are you sure you want to delete this rendered video preview? You can adjust images or voiceover settings and re-render.')) {
+      setRenderedVideoUrl(null);
+      setVideoCurrentTime(0);
+    }
+  };
+
   const copyTimestamps = () => {
     if (!formattedTimestampsText) return;
     navigator.clipboard.writeText(formattedTimestampsText);
@@ -716,9 +725,9 @@ export default function Home() {
                   style={{ background: 'var(--accent-emerald-soft)', color: 'var(--accent-emerald)', borderColor: 'rgba(16,185,129,0.2)' }}
                 >
                   {isMatchingImages ? (
-                    <><RefreshCw className="spinner" style={{ width: 13, height: 13 }} /><span>AI Matching...</span></>
+                    <><RefreshCw className="spinner" style={{ width: 13, height: 13 }} /><span>Matching Images...</span></>
                   ) : (
-                    <><Sparkles style={{ width: 13, height: 13 }} /><span>Batch AI Image Matcher</span></>
+                    <><Hash style={{ width: 13, height: 13 }} /><span>Batch Image Matcher (Numbered)</span></>
                   )}
                 </button>
                 <button className="btn-secondary" onClick={downloadPromptsTxt}>
@@ -1752,7 +1761,7 @@ export default function Home() {
                               onClick={() => batchFileInputRef.current?.click()}
                               style={{ fontSize: 11, color: 'var(--accent-emerald)' }}
                             >
-                              + Upload / Batch Match Images
+                              + Upload / Match Images (Numbered)
                             </button>
                           </div>
 
@@ -1818,9 +1827,32 @@ export default function Home() {
                               </span>
                             </div>
 
-                            <span className="badge" style={{ background: 'var(--accent-emerald-soft)', color: 'var(--accent-emerald)' }}>
-                              1080p H.264
-                            </span>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <span className="badge" style={{ background: 'var(--accent-emerald-soft)', color: 'var(--accent-emerald)' }}>
+                                1080p H.264
+                              </span>
+                              <button
+                                type="button"
+                                onClick={handleDiscardRenderedVideo}
+                                style={{
+                                  background: 'rgba(239, 68, 68, 0.1)',
+                                  border: '1px solid rgba(239, 68, 68, 0.25)',
+                                  color: '#f87171',
+                                  borderRadius: 'var(--radius-sm)',
+                                  padding: '4px 10px',
+                                  fontSize: 11,
+                                  fontWeight: 600,
+                                  cursor: 'pointer',
+                                  display: 'flex',
+                                  alignItems: 'center',
+                                  gap: 4
+                                }}
+                                title="Delete video preview"
+                              >
+                                <Trash2 style={{ width: 12, height: 12 }} />
+                                Delete Video
+                              </button>
+                            </div>
                           </div>
 
                           {/* HTML5 Video Player */}
@@ -1969,6 +2001,15 @@ export default function Home() {
                             >
                               <Download style={{ width: 16, height: 16 }} />
                               <span>Download Explainer Video (.mp4)</span>
+                            </button>
+                            <button
+                              onClick={handleDiscardRenderedVideo}
+                              className="btn-secondary"
+                              style={{ padding: '14px 20px', borderColor: 'rgba(239, 68, 68, 0.3)', color: '#f87171', background: 'rgba(239, 68, 68, 0.08)' }}
+                              title="Delete current video and re-render"
+                            >
+                              <Trash2 style={{ width: 16, height: 16 }} />
+                              <span>Delete & Re-render</span>
                             </button>
                           </div>
                         </div>

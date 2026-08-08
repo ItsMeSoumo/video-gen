@@ -2,7 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import os from 'os';
 import { VideoRenderConfig, VideoRenderResult } from './types';
-import { generateAssSubtitleFile } from './ass-subtitle-builder';
+import { generateAssSubtitleFile, getWordTimeSec } from './ass-subtitle-builder';
 import { createPlaceholderDoodleCanvas } from './frame-composer';
 import { executeFfmpegRender } from './ffmpeg-executor';
 
@@ -44,70 +44,85 @@ function findWordSequenceIndex(wordTimestamps: any[], targetWords: string[], min
 }
 
 /**
- * Calculates exact scene start times and durations directly aligned to Whisper speech timestamps.
- * Zero offset ensures perfect 1-to-1 frame sync with Whisper audio timestamps.
+ * Calculates exact scene start times and durations directly aligned to speech narration pace & audio track length.
+ * Prevents image scenes from transitioning prematurely before speech ends.
  */
-function alignSceneDurationsWithWhisper(scenes: any[], wordTimestamps: any[]) {
+function alignSceneDurationsWithWhisper(scenes: any[], wordTimestamps: any[], measuredAudioDurationSec: number = 0) {
   if (!scenes || scenes.length === 0) return;
 
-  let totalAudioDuration = 0;
+  const sceneWordCounts = scenes.map((s) => {
+    const text = (s.narration_text || s.visual_description || '').trim();
+    const words = text.toLowerCase().replace(/[^\w\s]/g, '').split(/\s+/).filter(Boolean);
+    return Math.max(1, words.length);
+  });
+
+  const totalWords = sceneWordCounts.reduce((a, b) => a + b, 0);
+
+  let realTotalDuration = measuredAudioDurationSec > 0 ? measuredAudioDurationSec : 0;
   if (wordTimestamps && wordTimestamps.length > 0) {
     const lastW = wordTimestamps[wordTimestamps.length - 1];
-    totalAudioDuration = lastW?.end_seconds ?? lastW?.end ?? 0;
+    const lastEnd = getWordTimeSec(lastW, 'end');
+    if (lastEnd > realTotalDuration) {
+      realTotalDuration = lastEnd;
+    }
   }
 
-  if (!wordTimestamps || wordTimestamps.length === 0) {
-    let accum = 0;
-    for (let i = 0; i < scenes.length; i++) {
-      scenes[i].start_time = parseFloat(accum.toFixed(2));
-      scenes[i].duration_seconds = scenes[i].duration_seconds || 3.0;
-      scenes[i].end_time = parseFloat((accum + scenes[i].duration_seconds).toFixed(2));
-      accum += scenes[i].duration_seconds;
-    }
-    return;
+  if (realTotalDuration <= 0) {
+    realTotalDuration = scenes.reduce((acc, s) => acc + (s.duration_seconds || s.duration_estimated || 3.0), 0);
   }
+
+  console.log(`[Sync Engine] Total Audio Duration: ${realTotalDuration.toFixed(2)}s | Total Words: ${totalWords} across ${scenes.length} scenes`);
 
   let currentWordIdx = 0;
-  let accumulatedStartTime = wordTimestamps[0]?.start_seconds ?? wordTimestamps[0]?.start ?? 0;
+  let currentStartTime = 0;
 
   for (let i = 0; i < scenes.length; i++) {
     const scene = scenes[i];
-    const scriptWords = (scene.narration_text || '').toLowerCase().replace(/[^\w\s]/g, '').split(/\s+/).filter(Boolean);
+    scene.start_time = parseFloat(currentStartTime.toFixed(2));
 
-    scene.start_time = parseFloat(accumulatedStartTime.toFixed(2));
+    const wordRatio = sceneWordCounts[i] / totalWords;
+    const proportionalDuration = wordRatio * realTotalDuration;
+    // Enforce min scene duration threshold: must stay on screen at least 75% of proportional narration time
+    const minSceneDuration = Math.max(1.5, proportionalDuration * 0.75);
 
     let sceneEndTime: number;
 
     if (i < scenes.length - 1) {
-      const nextSceneScript = scenes[i + 1].narration_text || '';
-      const nextWords = nextSceneScript.toLowerCase().replace(/[^\w\s]/g, '').split(/\s+/).filter(Boolean);
+      let matchedTime: number | null = null;
 
-      const minSearchIndex = currentWordIdx + Math.max(1, Math.floor(scriptWords.length * 0.4));
-      const matchedIdx = findWordSequenceIndex(wordTimestamps, nextWords, minSearchIndex);
+      if (wordTimestamps && wordTimestamps.length > 0) {
+        const nextSceneScript = scenes[i + 1].narration_text || '';
+        const nextWords = nextSceneScript.toLowerCase().replace(/[^\w\s]/g, '').split(/\s+/).filter(Boolean);
 
-      if (matchedIdx !== -1) {
-        const nextW = wordTimestamps[matchedIdx];
-        const nextSpeechStart = nextW?.start_seconds ?? nextW?.start ?? (scene.start_time + 3.0);
-        sceneEndTime = Math.max(scene.start_time + 1.0, nextSpeechStart);
-        currentWordIdx = matchedIdx;
+        const minSearchIndex = currentWordIdx + Math.max(1, Math.floor(sceneWordCounts[i] * 0.5));
+        const matchedIdx = findWordSequenceIndex(wordTimestamps, nextWords, minSearchIndex);
+
+        if (matchedIdx !== -1) {
+          const matchedW = wordTimestamps[matchedIdx];
+          const speechStart = getWordTimeSec(matchedW, 'start');
+          if (speechStart > scene.start_time + minSceneDuration) {
+            matchedTime = speechStart;
+            currentWordIdx = matchedIdx;
+          }
+        }
+      }
+
+      if (matchedTime !== null) {
+        sceneEndTime = matchedTime;
       } else {
-        const advanceBy = Math.max(1, scriptWords.length);
-        const fallbackIdx = Math.min(wordTimestamps.length - 1, currentWordIdx + advanceBy);
-        const fallbackW = wordTimestamps[fallbackIdx];
-        sceneEndTime = fallbackW?.start_seconds ?? fallbackW?.start ?? (scene.start_time + 3.0);
-        currentWordIdx = fallbackIdx;
+        sceneEndTime = scene.start_time + proportionalDuration;
       }
     } else {
-      const lastW = wordTimestamps[wordTimestamps.length - 1];
-      sceneEndTime = lastW?.end_seconds ?? lastW?.end ?? (scene.start_time + 3.0);
+      // Last scene stretches all the way to the end of the voiceover audio track
+      sceneEndTime = realTotalDuration;
     }
 
-    const calculatedDuration = Math.max(1.0, sceneEndTime - scene.start_time);
+    const calculatedDuration = Math.max(1.2, sceneEndTime - scene.start_time);
     scene.duration_seconds = parseFloat(calculatedDuration.toFixed(2));
     scene.end_time = parseFloat((scene.start_time + scene.duration_seconds).toFixed(2));
-    accumulatedStartTime = scene.end_time;
+    currentStartTime = scene.end_time;
 
-    console.log(`[Whisper Exact Sync] Scene #${scene.scene_number}: Start=${scene.start_time}s, End=${scene.end_time}s, Duration=${scene.duration_seconds}s (Matched Index: ${currentWordIdx})`);
+    console.log(`[Sync Engine] Scene #${scene.scene_number}: Start=${scene.start_time}s, End=${scene.end_time}s, Duration=${scene.duration_seconds}s (Proportional Target: ${proportionalDuration.toFixed(2)}s)`);
   }
 }
 
@@ -183,16 +198,20 @@ export async function renderVideoPipeline(options: VideoRenderConfig): Promise<V
   // Ensure word timestamps exist (auto-trigger Groq Whisper if user hasn't clicked tab 2 button!)
   const activeWordTimestamps = await ensureWordTimestamps(audio_base64, word_timestamps);
 
-  // Auto-align scene durations & start times to exact Whisper word timestamps
-  alignSceneDurationsWithWhisper(scenes, activeWordTimestamps);
+  // Decode audio buffer and calculate exact audio duration in seconds
+  const cleanAudioBase64 = audio_base64.replace(/^data:audio\/\w+;base64,/, '');
+  const audioBuffer = Buffer.from(cleanAudioBase64, 'base64');
+  // For 24kHz 16-bit mono WAV, audio duration = (buffer length - 44 byte header) / 48000 bytes/sec
+  const measuredAudioDuration = Math.max(0.1, (audioBuffer.length - 44) / 48000);
+
+  // Auto-align scene durations & start times to exact speech narration pace & audio length
+  alignSceneDurationsWithWhisper(scenes, activeWordTimestamps, measuredAudioDuration);
 
   // Create temporary directory for rendering artifacts
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `autostudio_${Date.now()}_`));
 
   try {
     // 1. Write audio WAV file to temp dir
-    const cleanAudioBase64 = audio_base64.replace(/^data:audio\/\w+;base64,/, '');
-    const audioBuffer = Buffer.from(cleanAudioBase64, 'base64');
     const audioPath = path.join(tempDir, 'narration.wav');
     fs.writeFileSync(audioPath, audioBuffer);
 
