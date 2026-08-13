@@ -16,9 +16,14 @@ Available Character Poses:
 5. "explain_right" - Character gesturing with open hand towards Topic B. Use when detailing how Topic B works or its pros/cons.
 
 Available Active Topics:
-- "A" (only Topic A image highlighted/visible)
-- "B" (only Topic B image highlighted/visible)
-- "BOTH" (both Topic A and Topic B images visible at top)
+- "A" (Topic A focus)
+- "B" (Topic B focus)
+- "BOTH" (Both Topic A and B visible)
+
+CRITICAL SENTENCE-LEVEL VISUAL INTENT RULE:
+For every micro-scene, analyze the EXACT sentence meaning and output:
+1. "scene_image_query": a 3-5 word search query for a clean isolated image/icon/logo matching the sentence meaning (e.g. "Android smartphone customization widgets", "Apple A17 Bionic processor chip", "Google Play Store logo").
+2. "ai_image_prompt": a 3D studio product cutout prompt on white background (e.g. "3D glossy minimalist icon of smartphone customization widgets isolated on white background").
 
 Output Rules:
 1. Granular Pacing: 8 to 14 micro-scenes.
@@ -51,7 +56,7 @@ export async function POST(request: Request) {
       );
     }
 
-    console.log(`[Script Generator] Building comparison script for "${topic_a}" vs "${topic_b}" (${target_duration}s target)...`);
+    console.log(`[Script Generator] Building sentence-level comparison script for "${topic_a}" vs "${topic_b}"...`);
 
     const prompt = `
     ${SYSTEM_COMPARISON_PROMPT}
@@ -70,23 +75,29 @@ export async function POST(request: Request) {
         {
           "scene_number": 1,
           "duration_estimated": 2.5,
-          "narration_text": "This is a ${topic_a}.",
+          "narration_text": "This is ${topic_a}, the giant of open source.",
           "active_topic": "A",
-          "character_pose": "point_left"
+          "character_pose": "point_left",
+          "scene_image_query": "${topic_a} official logo vector",
+          "ai_image_prompt": "3D glossy ${topic_a} robot logo isolated on pure solid white background"
         },
         {
           "scene_number": 2,
           "duration_estimated": 2.5,
-          "narration_text": "And this is a ${topic_b}.",
+          "narration_text": "And this is ${topic_b}, famous for seamless integration.",
           "active_topic": "B",
-          "character_pose": "point_right"
+          "character_pose": "point_right",
+          "scene_image_query": "${topic_b} official logo vector",
+          "ai_image_prompt": "3D glossy ${topic_b} logo isolated on pure solid white background"
         },
         {
           "scene_number": 3,
           "duration_estimated": 2.5,
-          "narration_text": "So what's the difference between them?",
+          "narration_text": "So which operating system is actually better for you?",
           "active_topic": "BOTH",
-          "character_pose": "questioning"
+          "character_pose": "questioning",
+          "scene_image_query": "${topic_a} vs ${topic_b} smartphone comparison icon",
+          "ai_image_prompt": "3D minimalist vs icon comparing ${topic_a} and ${topic_b} isolated on white background"
         }
       ]
     }
@@ -157,12 +168,18 @@ export async function POST(request: Request) {
       const pose = validPoses.includes(s.character_pose) ? s.character_pose : (idx % 2 === 0 ? 'explain_left' : 'explain_right');
       const topic = validTopics.includes(s.active_topic) ? s.active_topic : 'BOTH';
 
+      const defaultQuery = s.active_topic === 'A' ? topic_a : s.active_topic === 'B' ? topic_b : `${topic_a} ${topic_b}`;
+      const imageQuery = s.scene_image_query || defaultQuery;
+      const aiPrompt = s.ai_image_prompt || `3D studio cutout of ${imageQuery} isolated on white background`;
+
       return {
         scene_number: s.scene_number || idx + 1,
         duration_estimated: Number(s.duration_estimated) || 2.5,
         narration_text: s.narration_text || '',
         character_pose: pose,
         active_topic: topic,
+        scene_image_query: imageQuery,
+        ai_image_prompt: aiPrompt,
       };
     });
 
@@ -177,7 +194,7 @@ export async function POST(request: Request) {
     };
 
     const elapsedTimeSec = ((Date.now() - startTime) / 1000).toFixed(2);
-    console.log(`✅ [Script Generator] Complete! Generated ${sanitizedScenes.length} scenes in ${elapsedTimeSec}s`);
+    console.log(`✅ [Script Generator] Complete! Generated ${sanitizedScenes.length} scenes with sentence visual queries in ${elapsedTimeSec}s`);
 
     return NextResponse.json({
       success: true,
@@ -185,9 +202,9 @@ export async function POST(request: Request) {
       elapsedTimeSec,
       result,
       log: [
-        `[${new Date().toLocaleTimeString()}] Request received for "${topic_a}" vs "${topic_b}"`,
+        `[${new Date().toLocaleTimeString()}] Script generated for "${topic_a}" vs "${topic_b}"`,
         `[${new Date().toLocaleTimeString()}] Querying Gemini AI model (${selectedModel})...`,
-        `[${new Date().toLocaleTimeString()}] Successfully parsed ${sanitizedScenes.length} scenes with character pose tags!`,
+        `[${new Date().toLocaleTimeString()}] Created ${sanitizedScenes.length} micro-scenes with sentence-level visual search queries!`,
       ],
     });
   } catch (error: any) {

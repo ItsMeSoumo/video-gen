@@ -3,20 +3,56 @@ import path from 'path';
 import { Resvg } from '@resvg/resvg-js';
 import { ComparisonPose, ActiveTopicFocus } from '@/types/comparison';
 
+// In-memory cache to avoid re-fetching the same remote image multiple times
+const imageCacheMap = new Map<string, string>();
+
 /**
- * Helper to convert local image paths, data URIs, or fallback SVGs into base64 data URLs for Resvg SVG embedding
+ * Async Helper with 5-second AbortSignal timeout and in-memory caching to prevent rendering hangs
  */
-export function imageToBase64DataUrl(inputPathOrUrl?: string): string | null {
+export async function imageToBase64DataUrl(inputPathOrUrl?: string): Promise<string | null> {
   if (!inputPathOrUrl || inputPathOrUrl.trim() === '') return null;
 
   const trimmed = inputPathOrUrl.trim();
 
-  // Already a base64 data URL
+  // 1. Already a base64 data URL
   if (trimmed.startsWith('data:image/')) {
     return trimmed;
   }
 
-  // Local filesystem path
+  // 2. Check in-memory cache
+  if (imageCacheMap.has(trimmed)) {
+    return imageCacheMap.get(trimmed)!;
+  }
+
+  // 3. Remote HTTP / HTTPS web URL with 5-second strict timeout
+  if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+    try {
+      console.log(`[Comparison Composer] Fetching remote HTTP image: ${trimmed.slice(0, 60)}...`);
+
+      // 5-second fetch timeout
+      const res = await fetch(trimmed, {
+        headers: { 'User-Agent': 'Mozilla/5.0' },
+        signal: AbortSignal.timeout(5000),
+      });
+
+      if (res.ok) {
+        const contentType = res.headers.get('content-type') || 'image/png';
+        const buffer = await res.arrayBuffer();
+        const base64 = Buffer.from(buffer).toString('base64');
+        const mime = contentType.split(';')[0];
+        const dataUri = `data:${mime};base64,${base64}`;
+
+        imageCacheMap.set(trimmed, dataUri);
+        return dataUri;
+      } else {
+        console.warn(`[Comparison Composer] HTTP status ${res.status} for ${trimmed.slice(0, 50)}`);
+      }
+    } catch (err: any) {
+      console.warn(`[Comparison Composer] Timeout or error fetching remote image (${err?.name || err?.message}): ${trimmed.slice(0, 50)}`);
+    }
+  }
+
+  // 4. Local filesystem path
   if (fs.existsSync(trimmed)) {
     try {
       const fileBuffer = fs.readFileSync(trimmed);
@@ -26,7 +62,9 @@ export function imageToBase64DataUrl(inputPathOrUrl?: string): string | null {
       else if (ext === '.webp') mimeType = 'image/webp';
       else if (ext === '.svg') mimeType = 'image/svg+xml';
 
-      return `data:${mimeType};base64,${fileBuffer.toString('base64')}`;
+      const dataUri = `data:${mimeType};base64,${fileBuffer.toString('base64')}`;
+      imageCacheMap.set(trimmed, dataUri);
+      return dataUri;
     } catch (err) {
       console.warn(`[Comparison Composer] Error reading local image file ${trimmed}:`, err);
     }
@@ -41,6 +79,7 @@ export interface ComparisonFrameOptions {
   topicB: string;
   imageAUrl?: string;
   imageBUrl?: string;
+  sceneImageUrl?: string;
   characterPose: ComparisonPose;
   activeTopic: ActiveTopicFocus;
   customCharacterPoses?: Partial<Record<ComparisonPose, string>>;
@@ -53,14 +92,15 @@ export function getDefaultPosePath(pose: ComparisonPose): string {
 }
 
 /**
- * Builds 1080x1920 9:16 high-res SVG canvas matching the comparison template layout
+ * Builds 1080x1920 9:16 high-res SVG canvas with dynamic scene image support
  */
-export function buildComparisonFrameSvg(options: ComparisonFrameOptions): string {
+export async function buildComparisonFrameSvg(options: ComparisonFrameOptions): Promise<string> {
   const {
     topicA,
     topicB,
     imageAUrl,
     imageBUrl,
+    sceneImageUrl,
     characterPose,
     activeTopic,
     customCharacterPoses = {},
@@ -69,13 +109,19 @@ export function buildComparisonFrameSvg(options: ComparisonFrameOptions): string
   const width = 1080;
   const height = 1920;
 
-  // Resolve base64 data URIs for images
-  const base64ImgA = imageToBase64DataUrl(imageAUrl);
-  const base64ImgB = imageToBase64DataUrl(imageBUrl);
+  // Dynamic Scene Image logic: if sceneImageUrl exists, use it for the active focus topic!
+  const finalImageA = activeTopic === 'A' && sceneImageUrl ? sceneImageUrl : imageAUrl;
+  const finalImageB = activeTopic === 'B' && sceneImageUrl ? sceneImageUrl : imageBUrl;
+
+  // Resolve base64 data URIs for images asynchronously
+  const [base64ImgA, base64ImgB] = await Promise.all([
+    imageToBase64DataUrl(finalImageA),
+    imageToBase64DataUrl(finalImageB),
+  ]);
 
   // Resolve character pose image
   const poseInput = customCharacterPoses[characterPose] || getDefaultPosePath(characterPose);
-  const base64Character = imageToBase64DataUrl(poseInput);
+  const base64Character = await imageToBase64DataUrl(poseInput);
 
   // Visibility logic
   const isAVisible = activeTopic === 'A' || activeTopic === 'BOTH';
@@ -92,7 +138,7 @@ export function buildComparisonFrameSvg(options: ComparisonFrameOptions): string
   <!-- Solid clean white background -->
   <rect width="100%" height="100%" fill="#ffffff" />
   
-  <!-- Slight subtle background top border line -->
+  <!-- Subtle background line -->
   <line x1="0" y1="600" x2="${width}" y2="600" stroke="#f1f5f9" stroke-width="4" />
 
   <!-- TOP SECTION: Topic A (Left Side) -->
@@ -102,7 +148,7 @@ export function buildComparisonFrameSvg(options: ComparisonFrameOptions): string
     ${
       base64ImgA
         ? `<image href="${base64ImgA}" x="20" y="20" width="400" height="300" preserveAspectRatio="xMidYMid meet" />`
-        : `<text x="220" y="180" font-family="Arial, sans-serif" font-size="28" font-weight="bold" fill="#64748b" text-anchor="middle">Image A</text>`
+        : `<text x="220" y="180" font-family="Arial, sans-serif" font-size="28" font-weight="bold" fill="#64748b" text-anchor="middle">${safeTopicA}</text>`
     }
     <!-- Label Title -->
     <text x="220" y="410" font-family="Arial, sans-serif" font-size="34" font-weight="900" fill="#0f172a" text-anchor="middle">${safeTopicA}</text>
@@ -115,7 +161,7 @@ export function buildComparisonFrameSvg(options: ComparisonFrameOptions): string
     ${
       base64ImgB
         ? `<image href="${base64ImgB}" x="20" y="20" width="400" height="300" preserveAspectRatio="xMidYMid meet" />`
-        : `<text x="220" y="180" font-family="Arial, sans-serif" font-size="28" font-weight="bold" fill="#64748b" text-anchor="middle">Image B</text>`
+        : `<text x="220" y="180" font-family="Arial, sans-serif" font-size="28" font-weight="bold" fill="#64748b" text-anchor="middle">${safeTopicB}</text>`
     }
     <!-- Label Title -->
     <text x="220" y="410" font-family="Arial, sans-serif" font-size="34" font-weight="900" fill="#0f172a" text-anchor="middle">${safeTopicB}</text>
@@ -144,13 +190,13 @@ export function buildComparisonFrameSvg(options: ComparisonFrameOptions): string
 }
 
 /**
- * Render frame SVG to high-res PNG image file
+ * Render frame SVG to high-res PNG image file (Async)
  */
-export function generateComparisonFramePng(
+export async function generateComparisonFramePng(
   options: ComparisonFrameOptions,
   outputPath: string
-): void {
-  const svgContent = buildComparisonFrameSvg(options);
+): Promise<void> {
+  const svgContent = await buildComparisonFrameSvg(options);
 
   const resvg = new Resvg(svgContent, {
     fitTo: {

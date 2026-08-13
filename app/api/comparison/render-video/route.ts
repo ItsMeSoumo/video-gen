@@ -6,6 +6,7 @@ import { ComparisonProjectConfig } from '@/types/comparison';
 import { generateComparisonFramePng } from '@/lib/video-engine/comparison-composer';
 import { generateAssSubtitleFile, getWordTimeSec } from '@/lib/video-engine/ass-subtitle-builder';
 import { executeFfmpegRender } from '@/lib/video-engine/ffmpeg-executor';
+import { alignSceneDurationsWithWhisper } from '@/lib/video-engine/renderer-service';
 
 /**
  * Auto-fetches Groq Whisper word timestamps if missing
@@ -98,15 +99,9 @@ export async function POST(request: Request) {
     const measuredAudioDuration = Math.max(0.1, (audioBuffer.length - 44) / 48000);
     logs.push(`[${new Date().toLocaleTimeString()}] Audio Track Measured Duration: ${measuredAudioDuration.toFixed(2)}s`);
 
-    // Calculate scene durations aligned to total narration duration
-    const totalScriptLength = scenes.reduce((acc, s) => acc + (s.narration_text?.length || 1), 0);
-    let currentStart = 0;
-    scenes.forEach((scene, i) => {
-      const ratio = (scene.narration_text?.length || 1) / totalScriptLength;
-      const calcDur = i === scenes.length - 1 ? measuredAudioDuration - currentStart : ratio * measuredAudioDuration;
-      (scene as any).duration_seconds = Math.max(1.2, parseFloat(calcDur.toFixed(2)));
-      currentStart += (scene as any).duration_seconds;
-    });
+    // Accurately align scene durations to exact Whisper speech timestamps (prevents early frame switches)
+    alignSceneDurationsWithWhisper(scenes, activeTimestamps, measuredAudioDuration);
+    logs.push(`[${new Date().toLocaleTimeString()}] Aligned ${scenes.length} scene frame durations to speech narration end times.`);
 
     // 3. Create temp render directory
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `comp_render_${Date.now()}_`));
@@ -138,13 +133,14 @@ export async function POST(request: Request) {
         const scene = scenes[i];
         const sceneImgPath = path.join(tempDir, `comp_scene_${scene.scene_number}.png`);
 
-        generateComparisonFramePng(
+        await generateComparisonFramePng(
           {
             sceneNumber: scene.scene_number,
             topicA: topic_a,
             topicB: topic_b,
             imageAUrl: image_a_url,
             imageBUrl: image_b_url,
+            sceneImageUrl: (scene as any).scene_image_url,
             characterPose: scene.character_pose,
             activeTopic: scene.active_topic,
             customCharacterPoses: character_poses,

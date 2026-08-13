@@ -47,7 +47,11 @@ function findWordSequenceIndex(wordTimestamps: any[], targetWords: string[], min
  * Calculates exact scene start times and durations directly aligned to speech narration pace & audio track length.
  * Prevents image scenes from transitioning prematurely before speech ends.
  */
-function alignSceneDurationsWithWhisper(scenes: any[], wordTimestamps: any[], measuredAudioDurationSec: number = 0) {
+/**
+ * Calculates exact scene start times and durations directly aligned to speech narration pace & audio track length.
+ * Prevents image scenes from transitioning prematurely before speech ends.
+ */
+export function alignSceneDurationsWithWhisper(scenes: any[], wordTimestamps: any[], measuredAudioDurationSec: number = 0) {
   if (!scenes || scenes.length === 0) return;
 
   const sceneWordCounts = scenes.map((s) => {
@@ -82,8 +86,7 @@ function alignSceneDurationsWithWhisper(scenes: any[], wordTimestamps: any[], me
 
     const wordRatio = sceneWordCounts[i] / totalWords;
     const proportionalDuration = wordRatio * realTotalDuration;
-    // Enforce min scene duration threshold: must stay on screen at least 75% of proportional narration time
-    const minSceneDuration = Math.max(1.5, proportionalDuration * 0.75);
+    const minSceneDuration = Math.max(1.0, proportionalDuration * 0.7);
 
     let sceneEndTime: number;
 
@@ -94,30 +97,39 @@ function alignSceneDurationsWithWhisper(scenes: any[], wordTimestamps: any[], me
         const nextSceneScript = scenes[i + 1].narration_text || '';
         const nextWords = nextSceneScript.toLowerCase().replace(/[^\w\s]/g, '').split(/\s+/).filter(Boolean);
 
-        const minSearchIndex = currentWordIdx + Math.max(1, Math.floor(sceneWordCounts[i] * 0.5));
+        const minSearchIndex = currentWordIdx + Math.max(1, Math.floor(sceneWordCounts[i] * 0.4));
         const matchedIdx = findWordSequenceIndex(wordTimestamps, nextWords, minSearchIndex);
 
         if (matchedIdx !== -1) {
           const matchedW = wordTimestamps[matchedIdx];
-          const speechStart = getWordTimeSec(matchedW, 'start');
-          if (speechStart > scene.start_time + minSceneDuration) {
-            matchedTime = speechStart;
+          const nextSpeechStart = getWordTimeSec(matchedW, 'start');
+          
+          // Also check end time of scene i's last spoken word
+          const prevWordIdx = Math.max(0, matchedIdx - 1);
+          const prevW = wordTimestamps[prevWordIdx];
+          const lastWordEnd = getWordTimeSec(prevW, 'end');
+
+          // Ensure scene i frame stays active until its last word completes!
+          const targetEndTime = Math.max(lastWordEnd, nextSpeechStart);
+
+          if (targetEndTime > scene.start_time + minSceneDuration) {
+            matchedTime = targetEndTime;
             currentWordIdx = matchedIdx;
           }
         }
       }
 
-      if (matchedTime !== null) {
+      if (matchedTime !== null && matchedTime > scene.start_time) {
         sceneEndTime = matchedTime;
       } else {
         sceneEndTime = scene.start_time + proportionalDuration;
       }
     } else {
-      // Last scene stretches all the way to the end of the voiceover audio track
+      // Last scene stretches to the end of the voiceover audio track
       sceneEndTime = realTotalDuration;
     }
 
-    const calculatedDuration = Math.max(1.2, sceneEndTime - scene.start_time);
+    const calculatedDuration = Math.max(1.0, sceneEndTime - scene.start_time);
     scene.duration_seconds = parseFloat(calculatedDuration.toFixed(2));
     scene.end_time = parseFloat((scene.start_time + scene.duration_seconds).toFixed(2));
     currentStartTime = scene.end_time;

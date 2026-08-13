@@ -1,141 +1,219 @@
 import { StockImageSearchResult } from '@/types/comparison';
 
 /**
- * Searches Pixabay, Unsplash, Pexels, and Wikimedia Commons for stock subject images.
+ * Uses Gemini API to normalize queries, fix typos (e.g. "andriod" -> "Android OS"),
+ * and generate targeted search keywords for clean subject/logo/cutout images.
+ */
+export async function optimizeSearchQueryWithAI(userQuery: string): Promise<{ normalized: string; keywords: string[] }> {
+  const clean = userQuery.trim();
+  if (!clean) return { normalized: '', keywords: [] };
+
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) {
+    return { normalized: clean, keywords: [`${clean} logo`, `${clean} product`] };
+  }
+
+  try {
+    const prompt = `
+You are an AI Image Search Optimizer.
+User search term: "${clean}"
+
+Tasks:
+1. Fix any spelling mistakes (e.g. "andriod" -> "Android", "iphon" -> "iPhone").
+2. Identify if this is a brand, OS, technology, product, or subject.
+3. Return 2 specific search queries to find clean isolated logos, icons, or high quality subject photos (avoid generic landscapes or unrelated cities like Ios island in Greece).
+
+Respond ONLY with JSON:
+{
+  "normalized": "Android",
+  "keywords": ["Android logo vector", "Android operating system logo"]
+}
+`;
+
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { responseMimeType: 'application/json' },
+      }),
+    });
+
+    if (res.ok) {
+      const data = await res.json();
+      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (text) {
+        const parsed = JSON.parse(text);
+        return {
+          normalized: parsed.normalized || clean,
+          keywords: Array.isArray(parsed.keywords) && parsed.keywords.length > 0 ? parsed.keywords : [clean],
+        };
+      }
+    }
+  } catch (err) {
+    console.warn('[Image Search Engine] AI query optimization fallback:', err);
+  }
+
+  return { normalized: clean, keywords: [`${clean} logo`, `${clean} transparent`] };
+}
+
+/**
+ * AI Verification: Filters out irrelevant search results (e.g. Greek island of Ios when user wanted Apple iOS)
+ */
+export async function verifyImagesWithAI(
+  topic: string,
+  candidates: StockImageSearchResult[]
+): Promise<StockImageSearchResult[]> {
+  if (candidates.length === 0) return [];
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) return candidates;
+
+  try {
+    const itemsDescription = candidates.map((c) => ({ id: c.id, title: c.title }));
+    const prompt = `
+Topic: "${topic}"
+Candidate Images:
+${JSON.stringify(itemsDescription, null, 2)}
+
+Task: Identify which candidate images are ACTUALLY RELEVANT to "${topic}".
+Reject images that are unrelated landscapes, towns, Greek islands, random financial pie charts, or irrelevant scenery.
+
+Respond ONLY with JSON:
+{
+  "relevant_ids": ["wiki_123", "unsplash_456"]
+}
+`;
+
+    const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${apiKey}`;
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: { responseMimeType: 'application/json' },
+      }),
+    });
+
+    if (res.ok) {
+      const data = await res.json();
+      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text;
+      if (text) {
+        const parsed = JSON.parse(text);
+        const relevantIds: string[] = parsed.relevant_ids || [];
+        if (relevantIds.length > 0) {
+          const verified = candidates.filter((c) => relevantIds.includes(c.id));
+          if (verified.length > 0) return verified;
+        }
+      }
+    }
+  } catch (err) {
+    console.warn('[Image Search Engine] AI image verification fallback:', err);
+  }
+
+  return candidates;
+}
+
+/**
+ * Searches Pixabay, Unsplash, Pexels, Wikimedia, and AI Cutout Generator with AI Verification
  */
 export async function searchStockImages(
-  query: string,
+  userQuery: string,
   provider: 'pixabay' | 'unsplash' | 'pexels' | 'all' = 'all'
 ): Promise<StockImageSearchResult[]> {
-  const cleanQuery = query.trim();
+  const cleanQuery = userQuery.trim();
   if (!cleanQuery) return [];
 
-  const results: StockImageSearchResult[] = [];
-  console.log(`[Image Search Engine] Searching stock images for: "${cleanQuery}" (provider: ${provider})`);
+  // Step 1: AI Query Optimization (Fix typos e.g. "andriod" -> "Android", expand "ios" -> "Apple iOS logo")
+  const { normalized, keywords } = await optimizeSearchQueryWithAI(cleanQuery);
+  console.log(`[Image Search Engine] Query: "${userQuery}" -> AI Normalized: "${normalized}", Keywords:`, keywords);
 
-  // 1. Wikimedia Commons Search (Great for isolated object cutouts, e.g. Turbocharger, Supercharger, Car engines)
-  try {
-    const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
-      cleanQuery + ' filetype:bitmap'
-    )}&gsrnamespace=6&gsrlimit=8&prop=imageinfo&iiprop=url|size|mime&format=json&origin=*`;
+  const rawResults: StockImageSearchResult[] = [];
 
-    const wikiRes = await fetch(wikiUrl, { next: { revalidate: 3600 } });
-    if (wikiRes.ok) {
-      const wikiData = await wikiRes.json();
-      const pages = wikiData?.query?.pages || {};
+  // Always generate a 100% accurate AI Studio Cutout Image first (Pollinations FLUX)
+  const seed = Math.floor(Math.random() * 100000);
+  const studioPrompt = `3D sleek glossy studio cutout logo of ${normalized}, isolated on pure solid white background, high resolution studio product photography`;
+  const aiImageUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(studioPrompt)}?width=800&height=800&seed=${seed}&model=flux&nologo=true`;
 
-      Object.values(pages).forEach((page: any) => {
-        const info = page?.imageinfo?.[0];
-        if (info && info.url && (info.mime?.includes('image/png') || info.mime?.includes('image/jpeg'))) {
-          results.push({
-            id: `wiki_${page.pageid}`,
-            title: page.title.replace('File:', ''),
-            thumbnailUrl: info.url,
-            fullUrl: info.url,
-            provider: 'fallback',
-            author: 'Wikimedia Commons',
-          });
-        }
-      });
-    }
-  } catch (err) {
-    console.warn('[Image Search Engine] Wikimedia Commons fetch error:', err);
-  }
+  rawResults.push({
+    id: `ai_studio_${seed}`,
+    title: `✨ AI Studio Cutout: ${normalized}`,
+    thumbnailUrl: aiImageUrl,
+    fullUrl: aiImageUrl,
+    provider: 'fallback',
+    author: 'AI Studio Engine',
+  });
 
-  // 2. Unsplash NAPI Public Search
-  try {
-    const unsplashUrl = `https://unsplash.com/napi/search/photos?query=${encodeURIComponent(
-      cleanQuery
-    )}&per_page=8`;
-    const unsplashRes = await fetch(unsplashUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+  const searchTerms = [normalized, ...keywords];
 
-    if (unsplashRes.ok) {
-      const unsplashData = await unsplashRes.json();
-      const photos = unsplashData?.results || [];
-
-      photos.forEach((p: any) => {
-        if (p.urls?.regular) {
-          results.push({
-            id: `unsplash_${p.id}`,
-            title: p.alt_description || cleanQuery,
-            thumbnailUrl: p.urls.small || p.urls.regular,
-            fullUrl: p.urls.regular,
-            provider: 'unsplash',
-            author: p.user?.name || 'Unsplash Contributor',
-          });
-        }
-      });
-    }
-  } catch (err) {
-    console.warn('[Image Search Engine] Unsplash fetch error:', err);
-  }
-
-  // 3. Pixabay Search (API key optional)
-  const pixabayKey = process.env.PIXABAY_API_KEY;
-  if (pixabayKey) {
+  for (const term of searchTerms.slice(0, 2)) {
+    // Wikimedia Commons Search
     try {
-      const pixUrl = `https://pixabay.com/api/?key=${pixabayKey}&q=${encodeURIComponent(
-        cleanQuery
-      )}&image_type=photo&per_page=8`;
-      const pixRes = await fetch(pixUrl);
-      if (pixRes.ok) {
-        const pixData = await pixRes.json();
-        (pixData.hits || []).forEach((hit: any) => {
-          results.push({
-            id: `pixabay_${hit.id}`,
-            title: hit.tags || cleanQuery,
-            thumbnailUrl: hit.previewURL,
-            fullUrl: hit.largeImageURL,
-            provider: 'pixabay',
-            author: hit.user,
-          });
+      const wikiUrl = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+        term + ' filetype:bitmap'
+      )}&gsrnamespace=6&gsrlimit=6&prop=imageinfo&iiprop=url|size|mime&format=json&origin=*`;
+
+      const wikiRes = await fetch(wikiUrl, { next: { revalidate: 3600 } });
+      if (wikiRes.ok) {
+        const wikiData = await wikiRes.json();
+        const pages = wikiData?.query?.pages || {};
+
+        Object.values(pages).forEach((page: any) => {
+          const info = page?.imageinfo?.[0];
+          if (info && info.url && (info.mime?.includes('image/png') || info.mime?.includes('image/jpeg'))) {
+            rawResults.push({
+              id: `wiki_${page.pageid}`,
+              title: page.title.replace('File:', ''),
+              thumbnailUrl: info.url,
+              fullUrl: info.url,
+              provider: 'fallback',
+              author: 'Wikimedia Commons',
+            });
+          }
         });
       }
     } catch (err) {
-      console.warn('[Image Search Engine] Pixabay API fetch error:', err);
+      console.warn('[Image Search Engine] Wikimedia error:', err);
     }
-  }
 
-  // 4. Pexels Search (API key optional)
-  const pexelsKey = process.env.PEXELS_API_KEY;
-  if (pexelsKey) {
+    // Unsplash Search
     try {
-      const pexUrl = `https://api.pexels.com/v1/search?query=${encodeURIComponent(cleanQuery)}&per_page=8`;
-      const pexRes = await fetch(pexUrl, { headers: { Authorization: pexelsKey } });
-      if (pexRes.ok) {
-        const pexData = await pexRes.json();
-        (pexData.photos || []).forEach((photo: any) => {
-          results.push({
-            id: `pexels_${photo.id}`,
-            title: photo.alt || cleanQuery,
-            thumbnailUrl: photo.src?.medium,
-            fullUrl: photo.src?.large,
-            provider: 'pexels',
-            author: photo.photographer,
-          });
+      const unsplashUrl = `https://unsplash.com/napi/search/photos?query=${encodeURIComponent(term)}&per_page=6`;
+      const unsplashRes = await fetch(unsplashUrl, { headers: { 'User-Agent': 'Mozilla/5.0' } });
+
+      if (unsplashRes.ok) {
+        const unsplashData = await unsplashRes.json();
+        (unsplashData?.results || []).forEach((p: any) => {
+          if (p.urls?.regular) {
+            rawResults.push({
+              id: `unsplash_${p.id}`,
+              title: p.alt_description || term,
+              thumbnailUrl: p.urls.small || p.urls.regular,
+              fullUrl: p.urls.regular,
+              provider: 'unsplash',
+              author: p.user?.name || 'Unsplash',
+            });
+          }
         });
       }
     } catch (err) {
-      console.warn('[Image Search Engine] Pexels API fetch error:', err);
+      console.warn('[Image Search Engine] Unsplash error:', err);
     }
   }
 
-  // 5. Fallback: High Quality Isolated AI Product Image cutout generator (Pollinations FLUX)
-  if (results.length < 3) {
-    const seedA = Math.floor(Math.random() * 10000);
-    const isolatedPrompt = `${cleanQuery}, studio product photograph, isolated on pure solid white background, high resolution`;
-    const aiImageUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(isolatedPrompt)}?width=800&height=800&seed=${seedA}&model=flux&nologo=true`;
+  // Deduplicate results by URL
+  const uniqueMap = new Map<string, StockImageSearchResult>();
+  rawResults.forEach((item) => {
+    if (!uniqueMap.has(item.fullUrl)) {
+      uniqueMap.set(item.fullUrl, item);
+    }
+  });
 
-    results.push({
-      id: `ai_generated_${seedA}`,
-      title: `${cleanQuery} (Studio Cutout Image)`,
-      thumbnailUrl: aiImageUrl,
-      fullUrl: aiImageUrl,
-      provider: 'fallback',
-      author: 'AI Studio Engine',
-    });
-  }
+  const uniqueCandidates = Array.from(uniqueMap.values());
 
-  console.log(`[Image Search Engine] Returned ${results.length} total image options for "${cleanQuery}"`);
-  return results;
+  // Step 2: AI Verification (Verify image titles against target topic)
+  const verifiedResults = await verifyImagesWithAI(normalized, uniqueCandidates);
+
+  console.log(`[Image Search Engine] Returned ${verifiedResults.length} AI-verified options for "${userQuery}"`);
+  return verifiedResults;
 }

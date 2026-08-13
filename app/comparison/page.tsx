@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import Link from 'next/link';
 import {
   Sparkles,
@@ -23,6 +23,9 @@ import {
   ChevronRight,
   HelpCircle,
   Zap,
+  Trash2,
+  Upload,
+  Eye,
 } from 'lucide-react';
 import {
   ComparisonPose,
@@ -34,20 +37,12 @@ import {
 
 export default function ComparisonStudioPage() {
   // Topics & General Config
-  const [topicA, setTopicA] = useState('Turbo Charger');
-  const [topicB, setTopicB] = useState('Super Charger');
+  const [topicA, setTopicA] = useState('Android');
+  const [topicB, setTopicB] = useState('iOS');
 
-  // Images for Topic A and Topic B
+  // Global default fallback images for Topic A and Topic B
   const [imageAUrl, setImageAUrl] = useState<string>('');
   const [imageBUrl, setImageBUrl] = useState<string>('');
-
-  // Image search states
-  const [searchQueryA, setSearchQueryA] = useState('Turbo Charger');
-  const [searchQueryB, setSearchQueryB] = useState('Super Charger');
-  const [searchResultsA, setSearchResultsA] = useState<StockImageSearchResult[]>([]);
-  const [searchResultsB, setSearchResultsB] = useState<StockImageSearchResult[]>([]);
-  const [isSearchingA, setIsSearchingA] = useState(false);
-  const [isSearchingB, setIsSearchingB] = useState(false);
 
   // Character pose image custom overrides (base64 data URLs)
   const [customPoses, setCustomPoses] = useState<Partial<Record<ComparisonPose, string>>>({});
@@ -55,6 +50,8 @@ export default function ComparisonStudioPage() {
   // Script & Scenes
   const [scriptResult, setScriptResult] = useState<ComparisonScriptResult | null>(null);
   const [isGeneratingScript, setIsGeneratingScript] = useState(false);
+  const [fetchingSceneIndex, setFetchingSceneIndex] = useState<number | null>(null);
+  const [isBatchFetching, setIsBatchFetching] = useState(false);
 
   // Audio / TTS Voiceover
   const [selectedVoice, setSelectedVoice] = useState('Puck');
@@ -66,69 +63,18 @@ export default function ComparisonStudioPage() {
   const [renderedVideoUrl, setRenderedVideoUrl] = useState<string | null>(null);
   const [renderedVideoStats, setRenderedVideoStats] = useState<{ duration: number; sizeMb: string } | null>(null);
 
-  // Real-time Event Terminal Logs
-  const [logs, setLogs] = useState<string[]>([
-    `[${new Date().toLocaleTimeString()}] 🚀 Comparison Studio Ready. Enter Topic A & Topic B to begin.`,
-  ]);
+  // Real-time Event Terminal Logs (Avoid SSR Hydration mismatch)
+  const [logs, setLogs] = useState<string[]>([]);
+
+  useEffect(() => {
+    setLogs([`[${new Date().toLocaleTimeString()}] 🚀 Script-First Comparison Studio Ready. Enter Topic A & Topic B to begin.`]);
+  }, []);
 
   const appendLog = (msg: string) => {
     setLogs((prev) => [...prev, `[${new Date().toLocaleTimeString()}] ${msg}`]);
   };
 
-  // 1. Stock Image Search Handler
-  const handleSearchImages = async (target: 'A' | 'B') => {
-    const query = target === 'A' ? searchQueryA : searchQueryB;
-    if (!query.trim()) return;
-
-    if (target === 'A') setIsSearchingA(true);
-    else setIsSearchingB(true);
-
-    appendLog(`Searching stock images for Topic ${target}: "${query}"...`);
-
-    try {
-      const res = await fetch('/api/search-images', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query }),
-      });
-
-      const data = await res.json();
-      if (res.ok && data.success) {
-        if (target === 'A') {
-          setSearchResultsA(data.images);
-          if (data.images.length > 0 && !imageAUrl) {
-            setImageAUrl(data.images[0].fullUrl);
-          }
-        } else {
-          setSearchResultsB(data.images);
-          if (data.images.length > 0 && !imageBUrl) {
-            setImageBUrl(data.images[0].fullUrl);
-          }
-        }
-        appendLog(`Found ${data.images.length} image options for Topic ${target}`);
-      } else {
-        appendLog(`⚠️ Image search failed for Topic ${target}: ${data.error || 'Unknown error'}`);
-      }
-    } catch (err: any) {
-      appendLog(`❌ Image search error: ${err?.message || err}`);
-    } finally {
-      if (target === 'A') setIsSearchingA(false);
-      else setIsSearchingB(false);
-    }
-  };
-
-  // 2. Custom Character Pose File Upload Handler
-  const handlePoseUpload = (pose: ComparisonPose, file: File) => {
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const dataUrl = e.target?.result as string;
-      setCustomPoses((prev) => ({ ...prev, [pose]: dataUrl }));
-      appendLog(`Custom character pose image uploaded for "${pose}"`);
-    };
-    reader.readAsDataURL(file);
-  };
-
-  // 3. Comparison Script Generation
+  // 1. Step 1: Script Generation FIRST
   const handleGenerateScript = async () => {
     if (!topicA.trim() || !topicB.trim()) {
       alert('Please enter both Topic A and Topic B');
@@ -151,7 +97,10 @@ export default function ComparisonStudioPage() {
         if (data.log) {
           data.log.forEach((l: string) => setLogs((prev) => [...prev, l]));
         }
-        appendLog(`✅ Generated script with ${data.result.scenes.length} micro-scenes!`);
+        appendLog(`✅ Script generated! Auto-fetching sentence visual images for ${data.result.scenes.length} scenes...`);
+
+        // Automatically trigger batch scene image fetching!
+        autoFetchAllSceneImages(data.result.scenes);
       } else {
         appendLog(`❌ Script generation failed: ${data.error || data.details}`);
         alert(`Script generation error: ${data.error || data.details}`);
@@ -163,7 +112,88 @@ export default function ComparisonStudioPage() {
     }
   };
 
-  // 4. Update Scene Pose or Active Topic
+  // 2. Fetch Images for a Single Scene Sentence
+  const fetchImagesForScene = async (sceneIndex: number, queryOverride?: string) => {
+    if (!scriptResult) return;
+    const scene = scriptResult.scenes[sceneIndex];
+    const query = queryOverride || scene.scene_image_query || scene.narration_text;
+
+    setFetchingSceneIndex(sceneIndex);
+    appendLog(`Searching images for Scene #${sceneIndex + 1}: "${query}"...`);
+
+    try {
+      const res = await fetch('/api/comparison/fetch-scene-images', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          query,
+          ai_prompt: scene.ai_image_prompt,
+        }),
+      });
+
+      const data = await res.json();
+      if (res.ok && data.success) {
+        const updatedScenes = [...scriptResult.scenes];
+        updatedScenes[sceneIndex].candidate_images = data.images;
+        if (data.images.length > 0 && !updatedScenes[sceneIndex].scene_image_url) {
+          updatedScenes[sceneIndex].scene_image_url = data.images[0].fullUrl;
+        }
+        setScriptResult({ ...scriptResult, scenes: updatedScenes });
+        appendLog(`Fetched ${data.images.length} candidates for Scene #${sceneIndex + 1}`);
+      } else {
+        appendLog(`⚠️ Scene #${sceneIndex + 1} image fetch error: ${data.error}`);
+      }
+    } catch (err: any) {
+      appendLog(`❌ Scene image fetch exception: ${err?.message || err}`);
+    } finally {
+      setFetchingSceneIndex(null);
+    }
+  };
+
+  // Batch Auto-Fetch Images for All Scenes
+  const autoFetchAllSceneImages = async (scenesList?: ComparisonScene[]) => {
+    const scenesToFetch = scenesList || scriptResult?.scenes;
+    if (!scenesToFetch || scenesToFetch.length === 0) return;
+
+    setIsBatchFetching(true);
+    appendLog(`Batch fetching contextual scene images for ${scenesToFetch.length} scenes...`);
+
+    for (let i = 0; i < scenesToFetch.length; i++) {
+      await fetchImagesForScene(i, scenesToFetch[i].scene_image_query);
+    }
+
+    setIsBatchFetching(false);
+    appendLog(`🎉 All scene visual images loaded!`);
+  };
+
+  // 3. User Controls: Select Image, Discard Image, Upload Custom Image per Scene
+  const selectSceneImage = (sceneIndex: number, imageUrl: string) => {
+    if (!scriptResult) return;
+    const updated = [...scriptResult.scenes];
+    updated[sceneIndex].scene_image_url = imageUrl;
+    setScriptResult({ ...scriptResult, scenes: updated });
+    appendLog(`Selected image for Scene #${sceneIndex + 1}`);
+  };
+
+  const discardSceneImage = (sceneIndex: number) => {
+    if (!scriptResult) return;
+    const updated = [...scriptResult.scenes];
+    updated[sceneIndex].scene_image_url = undefined;
+    setScriptResult({ ...scriptResult, scenes: updated });
+    appendLog(`Discarded image for Scene #${sceneIndex + 1}`);
+  };
+
+  const uploadCustomSceneImage = (sceneIndex: number, file: File) => {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      const dataUrl = e.target?.result as string;
+      selectSceneImage(sceneIndex, dataUrl);
+      appendLog(`Uploaded custom replacement image for Scene #${sceneIndex + 1}`);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // Update Scene Pose or Active Topic
   const updateScenePose = (index: number, newPose: ComparisonPose) => {
     if (!scriptResult) return;
     const updated = [...scriptResult.scenes];
@@ -180,7 +210,7 @@ export default function ComparisonStudioPage() {
     appendLog(`Updated Scene #${index + 1} topic focus to "${newFocus}"`);
   };
 
-  // 5. Generate Voiceover TTS Audio
+  // 4. Generate Voiceover TTS Audio
   const handleGenerateVoiceover = async () => {
     if (!scriptResult) return;
     setIsGeneratingAudio(true);
@@ -211,7 +241,7 @@ export default function ComparisonStudioPage() {
     }
   };
 
-  // 6. Full Video Rendering Pipeline
+  // 5. Full Video Rendering Pipeline
   const handleRenderVideo = async () => {
     if (!scriptResult) {
       alert('Please generate script first');
@@ -224,7 +254,7 @@ export default function ComparisonStudioPage() {
     }
 
     setIsRenderingVideo(true);
-    appendLog(`Starting FFmpeg 9:16 vertical comparison video rendering pipeline...`);
+    appendLog(`Starting FFmpeg 9:16 vertical comparison video rendering pipeline with dynamic scene images...`);
 
     try {
       const res = await fetch('/api/comparison/render-video', {
@@ -289,8 +319,8 @@ export default function ComparisonStudioPage() {
               <Layers className="w-4 h-4" />
             </div>
             <div>
-              <h1 className="font-bold text-lg text-white leading-none">Character Comparison Studio</h1>
-              <p className="text-xs text-slate-400 mt-0.5">Fixed 9:16 Vertical Template with 5-Pose Animation Engine</p>
+              <h1 className="font-bold text-lg text-white leading-none">Script-First Comparison Studio</h1>
+              <p className="text-xs text-slate-400 mt-0.5">Dynamic Scene Images & Sentence Visual Engine</p>
             </div>
           </div>
         </div>
@@ -306,210 +336,64 @@ export default function ComparisonStudioPage() {
       <main className="max-w-7xl mx-auto px-6 py-8 grid grid-cols-1 lg:grid-cols-12 gap-8">
         {/* Left Column: Form Controls & Configurations (7 Cols) */}
         <div className="lg:col-span-7 space-y-8">
-          {/* SECTION 1: Topic A vs Topic B Setup */}
+          {/* STEP 1: Topic Inputs & Generate Script FIRST */}
           <section className="bg-[#0f172a]/90 rounded-2xl p-6 border border-slate-800 shadow-xl space-y-6">
             <div className="flex items-center justify-between border-b border-slate-800/80 pb-4">
               <div className="flex items-center gap-3">
                 <span className="w-7 h-7 rounded-full bg-cyan-500/20 text-cyan-400 font-bold text-xs flex items-center justify-center border border-cyan-500/30">
                   1
                 </span>
-                <h2 className="font-bold text-base text-white">Compare Topics & Search Subject Images</h2>
+                <div>
+                  <h2 className="font-bold text-base text-white">Step 1: Enter Topics & Generate Script FIRST</h2>
+                  <p className="text-xs text-slate-400">AI reads every sentence to determine exact visual images per scene</p>
+                </div>
               </div>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
               {/* Topic A Input */}
               <div className="space-y-2">
-                <label className="text-xs font-semibold text-slate-300 flex items-center justify-between">
-                  <span>Topic A (Left Subject)</span>
-                  <span className="text-[10px] text-cyan-400 font-mono">Poses: 1 & 4</span>
-                </label>
+                <label className="text-xs font-semibold text-slate-300">Topic A (Left Subject)</label>
                 <input
                   type="text"
                   value={topicA}
-                  onChange={(e) => {
-                    setTopicA(e.target.value);
-                    setSearchQueryA(e.target.value);
-                  }}
-                  placeholder="e.g. Turbo Charger"
+                  onChange={(e) => setTopicA(e.target.value)}
+                  placeholder="e.g. Android"
                   className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-white placeholder-slate-500 focus:outline-none focus:border-cyan-500 text-sm"
                 />
-                <div className="flex gap-2 mt-2">
-                  <input
-                    type="text"
-                    value={searchQueryA}
-                    onChange={(e) => setSearchQueryA(e.target.value)}
-                    placeholder="Search stock query"
-                    className="flex-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-200"
-                  />
-                  <button
-                    onClick={() => handleSearchImages('A')}
-                    disabled={isSearchingA}
-                    className="px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white text-xs font-medium flex items-center gap-1 transition-colors disabled:opacity-50"
-                  >
-                    {isSearchingA ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
-                    Search
-                  </button>
-                </div>
               </div>
 
               {/* Topic B Input */}
               <div className="space-y-2">
-                <label className="text-xs font-semibold text-slate-300 flex items-center justify-between">
-                  <span>Topic B (Right Subject)</span>
-                  <span className="text-[10px] text-indigo-400 font-mono">Poses: 2 & 5</span>
-                </label>
+                <label className="text-xs font-semibold text-slate-300">Topic B (Right Subject)</label>
                 <input
                   type="text"
                   value={topicB}
-                  onChange={(e) => {
-                    setTopicB(e.target.value);
-                    setSearchQueryB(e.target.value);
-                  }}
-                  placeholder="e.g. Super Charger"
+                  onChange={(e) => setTopicB(e.target.value)}
+                  placeholder="e.g. iOS"
                   className="w-full px-4 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 text-sm"
                 />
-                <div className="flex gap-2 mt-2">
-                  <input
-                    type="text"
-                    value={searchQueryB}
-                    onChange={(e) => setSearchQueryB(e.target.value)}
-                    placeholder="Search stock query"
-                    className="flex-1 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-200"
-                  />
-                  <button
-                    onClick={() => handleSearchImages('B')}
-                    disabled={isSearchingB}
-                    className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium flex items-center gap-1 transition-colors disabled:opacity-50"
-                  >
-                    {isSearchingB ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Search className="w-3.5 h-3.5" />}
-                    Search
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Selected Subject Images Preview & Stock Results */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2">
-              {/* Selected Image A Preview */}
-              <div className="p-3 bg-slate-950/70 rounded-xl border border-slate-800/80 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-cyan-400">Selected Subject A Image:</span>
-                  <label className="text-[10px] text-slate-400 hover:text-white cursor-pointer underline">
-                    Upload Custom
-                    <input
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) {
-                          const reader = new FileReader();
-                          reader.onload = (ev) => setImageAUrl(ev.target?.result as string);
-                          reader.readAsDataURL(file);
-                        }
-                      }}
-                    />
-                  </label>
-                </div>
-                {imageAUrl ? (
-                  <div className="relative h-28 w-full bg-slate-900 rounded-lg overflow-hidden border border-cyan-500/30 flex items-center justify-center p-2">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={imageAUrl} alt={topicA} className="max-h-full max-w-full object-contain" />
-                  </div>
-                ) : (
-                  <div className="h-28 bg-slate-900/50 rounded-lg border border-dashed border-slate-800 flex items-center justify-center text-xs text-slate-500">
-                    No image selected (Search or Upload)
-                  </div>
-                )}
-                {/* Search Results A Carousel */}
-                {searchResultsA.length > 0 && (
-                  <div className="flex gap-2 overflow-x-auto pb-1 pt-1 scrollbar-thin">
-                    {searchResultsA.map((img) => (
-                      <button
-                        key={img.id}
-                        onClick={() => setImageAUrl(img.fullUrl)}
-                        className={`relative flex-shrink-0 w-12 h-12 rounded-md overflow-hidden border transition-all ${
-                          imageAUrl === img.fullUrl ? 'border-cyan-400 ring-2 ring-cyan-500/40' : 'border-slate-800 opacity-60 hover:opacity-100'
-                        }`}
-                      >
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src={img.thumbnailUrl} alt={img.title} className="w-full h-full object-cover" />
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Selected Image B Preview */}
-              <div className="p-3 bg-slate-950/70 rounded-xl border border-slate-800/80 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-indigo-400">Selected Subject B Image:</span>
-                  <label className="text-[10px] text-slate-400 hover:text-white cursor-pointer underline">
-                    Upload Custom
-                    <input
-                      type="file"
-                      accept="image/*"
-                      className="hidden"
-                      onChange={(e) => {
-                        const file = e.target.files?.[0];
-                        if (file) {
-                          const reader = new FileReader();
-                          reader.onload = (ev) => setImageBUrl(ev.target?.result as string);
-                          reader.readAsDataURL(file);
-                        }
-                      }}
-                    />
-                  </label>
-                </div>
-                {imageBUrl ? (
-                  <div className="relative h-28 w-full bg-slate-900 rounded-lg overflow-hidden border border-indigo-500/30 flex items-center justify-center p-2">
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img src={imageBUrl} alt={topicB} className="max-h-full max-w-full object-contain" />
-                  </div>
-                ) : (
-                  <div className="h-28 bg-slate-900/50 rounded-lg border border-dashed border-slate-800 flex items-center justify-center text-xs text-slate-500">
-                    No image selected (Search or Upload)
-                  </div>
-                )}
-                {/* Search Results B Carousel */}
-                {searchResultsB.length > 0 && (
-                  <div className="flex gap-2 overflow-x-auto pb-1 pt-1 scrollbar-thin">
-                    {searchResultsB.map((img) => (
-                      <button
-                        key={img.id}
-                        onClick={() => setImageBUrl(img.fullUrl)}
-                        className={`relative flex-shrink-0 w-12 h-12 rounded-md overflow-hidden border transition-all ${
-                          imageBUrl === img.fullUrl ? 'border-indigo-400 ring-2 ring-indigo-500/40' : 'border-slate-800 opacity-60 hover:opacity-100'
-                        }`}
-                      >
-                        {/* eslint-disable-next-line @next/next/no-img-element */}
-                        <img src={img.thumbnailUrl} alt={img.title} className="w-full h-full object-cover" />
-                      </button>
-                    ))}
-                  </div>
-                )}
               </div>
             </div>
 
             <button
               onClick={handleGenerateScript}
               disabled={isGeneratingScript}
-              className="w-full py-3 rounded-xl bg-gradient-to-r from-cyan-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white font-bold text-sm shadow-lg shadow-cyan-500/20 flex items-center justify-center gap-2 transition-all disabled:opacity-50"
+              className="w-full py-3.5 rounded-xl bg-gradient-to-r from-cyan-500 to-indigo-600 hover:from-cyan-400 hover:to-indigo-500 text-white font-bold text-sm shadow-xl shadow-cyan-500/20 flex items-center justify-center gap-2 transition-all disabled:opacity-50"
             >
               {isGeneratingScript ? (
                 <>
-                  <RefreshCw className="w-4 h-4 animate-spin" /> Generating AI Comparison Script...
+                  <RefreshCw className="w-4 h-4 animate-spin" /> Generating Script & Analyzing Sentence Visuals...
                 </>
               ) : (
                 <>
-                  <Sparkles className="w-4 h-4" /> Generate Comparison Script with AI Poses
+                  <Sparkles className="w-4 h-4" /> 🚀 Generate Script FIRST & Analyze Sentence Visuals
                 </>
               )}
             </button>
           </section>
 
-          {/* SECTION 2: 5-Pose Character Manager */}
+          {/* STEP 2: Character Pose Asset Manager */}
           <section className="bg-[#0f172a]/90 rounded-2xl p-6 border border-slate-800 shadow-xl space-y-4">
             <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
               <div className="flex items-center gap-3">
@@ -518,7 +402,7 @@ export default function ComparisonStudioPage() {
                 </span>
                 <div>
                   <h2 className="font-bold text-base text-white">5 Character Pose Asset Manager</h2>
-                  <p className="text-xs text-slate-400">Uses default SVG vectors or click to upload your custom PNG cutouts</p>
+                  <p className="text-xs text-slate-400">Uses default vector graphics or click to upload custom PNG cutouts</p>
                 </div>
               </div>
             </div>
@@ -543,7 +427,12 @@ export default function ComparisonStudioPage() {
                       className="hidden"
                       onChange={(e) => {
                         const file = e.target.files?.[0];
-                        if (file) handlePoseUpload(pose.key, file);
+                        if (file) {
+                          const reader = new FileReader();
+                          reader.onload = (ev) =>
+                            setCustomPoses((prev) => ({ ...prev, [pose.key]: ev.target?.result as string }));
+                          reader.readAsDataURL(file);
+                        }
                       }}
                     />
                   </label>
@@ -552,59 +441,66 @@ export default function ComparisonStudioPage() {
             </div>
           </section>
 
-          {/* SECTION 3: AI Script & Scene Character Pose Timeline */}
+          {/* STEP 3: Dynamic Scene-by-Scene Visual Matrix */}
           {scriptResult && (
             <section className="bg-[#0f172a]/90 rounded-2xl p-6 border border-slate-800 shadow-xl space-y-5">
-              <div className="flex items-center justify-between border-b border-slate-800/80 pb-4">
+              <div className="flex flex-col sm:flex-row items-start sm:items-center justify-between border-b border-slate-800/80 pb-4 gap-3">
                 <div className="flex items-center gap-3">
                   <span className="w-7 h-7 rounded-full bg-indigo-500/20 text-indigo-400 font-bold text-xs flex items-center justify-center border border-indigo-500/30">
                     3
                   </span>
                   <div>
                     <h2 className="font-bold text-base text-white">{scriptResult.title}</h2>
-                    <p className="text-xs text-slate-400">{scriptResult.scenes.length} Micro-scenes with Pose & Topic Focus Tags</p>
+                    <p className="text-xs text-slate-400">
+                      {scriptResult.scenes.length} Scenes | Sentence Visual Queries & Candidate Discard Controls
+                    </p>
                   </div>
                 </div>
+
+                <button
+                  onClick={() => autoFetchAllSceneImages()}
+                  disabled={isBatchFetching}
+                  className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-semibold flex items-center gap-1.5 transition-colors disabled:opacity-50"
+                >
+                  {isBatchFetching ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <RefreshCw className="w-3.5 h-3.5" />}
+                  Re-fetch All Scene Images
+                </button>
               </div>
 
-              {/* Scenes Breakdown Cards */}
-              <div className="space-y-3 max-h-[420px] overflow-y-auto pr-1 scrollbar-thin">
+              {/* Scenes Matrix Cards */}
+              <div className="space-y-4 max-h-[500px] overflow-y-auto pr-1 scrollbar-thin">
                 {scriptResult.scenes.map((scene, idx) => (
                   <div
                     key={idx}
-                    className="p-3.5 bg-slate-950/70 rounded-xl border border-slate-800/90 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4"
+                    className="p-4 bg-slate-950/80 rounded-xl border border-slate-800/90 space-y-3"
                   >
-                    <div className="flex items-start gap-3 flex-1">
-                      <span className="w-6 h-6 rounded bg-slate-900 text-cyan-400 font-bold text-xs flex items-center justify-center border border-slate-800 flex-shrink-0 mt-0.5">
-                        #{scene.scene_number}
-                      </span>
-                      <div>
-                        <p className="text-xs text-slate-200 font-medium leading-relaxed">&ldquo;{scene.narration_text}&rdquo;</p>
+                    {/* Header: Scene # + Sentence text */}
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex items-start gap-2.5 flex-1">
+                        <span className="w-6 h-6 rounded bg-slate-900 text-cyan-400 font-bold text-xs flex items-center justify-center border border-slate-800 flex-shrink-0 mt-0.5">
+                          #{scene.scene_number}
+                        </span>
+                        <div>
+                          <p className="text-xs text-slate-200 font-semibold leading-relaxed">&ldquo;{scene.narration_text}&rdquo;</p>
+                        </div>
                       </div>
-                    </div>
 
-                    <div className="flex items-center gap-3 flex-shrink-0 w-full sm:w-auto justify-end border-t sm:border-t-0 border-slate-800/60 pt-2 sm:pt-0">
-                      {/* Active Topic Selector */}
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[9px] text-slate-500 uppercase font-bold">Focus</span>
+                      {/* Character Pose & Focus Selectors */}
+                      <div className="flex items-center gap-2 flex-shrink-0">
                         <select
                           value={scene.active_topic}
                           onChange={(e) => updateSceneTopicFocus(idx, e.target.value as ActiveTopicFocus)}
-                          className="text-xs bg-slate-900 border border-slate-800 text-slate-200 rounded px-2 py-1 focus:outline-none"
+                          className="text-[11px] bg-slate-900 border border-slate-800 text-slate-300 rounded px-2 py-1"
                         >
-                          <option value="A">Topic A (Left)</option>
-                          <option value="B">Topic B (Right)</option>
-                          <option value="BOTH">Both (Top)</option>
+                          <option value="A">Focus: A (Left)</option>
+                          <option value="B">Focus: B (Right)</option>
+                          <option value="BOTH">Focus: Both</option>
                         </select>
-                      </div>
 
-                      {/* Character Pose Selector */}
-                      <div className="flex flex-col gap-1">
-                        <span className="text-[9px] text-slate-500 uppercase font-bold">Character Pose</span>
                         <select
                           value={scene.character_pose}
                           onChange={(e) => updateScenePose(idx, e.target.value as ComparisonPose)}
-                          className="text-xs bg-slate-900 border border-cyan-500/40 text-cyan-300 font-semibold rounded px-2 py-1 focus:outline-none"
+                          className="text-[11px] bg-slate-900 border border-cyan-500/40 text-cyan-300 font-semibold rounded px-2 py-1"
                         >
                           {poseDetails.map((p) => (
                             <option key={p.key} value={p.key}>
@@ -612,6 +508,89 @@ export default function ComparisonStudioPage() {
                             </option>
                           ))}
                         </select>
+                      </div>
+                    </div>
+
+                    {/* Sentence Search Query & Active Image Display */}
+                    <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 pt-2 border-t border-slate-900">
+                      {/* Left: Search Query input & Re-roll */}
+                      <div className="sm:col-span-8 space-y-2">
+                        <div className="flex items-center gap-2">
+                          <span className="text-[10px] font-mono text-slate-400">Sentence Query:</span>
+                          <input
+                            type="text"
+                            value={scene.scene_image_query || ''}
+                            onChange={(e) => {
+                              const updated = [...scriptResult.scenes];
+                              updated[idx].scene_image_query = e.target.value;
+                              setScriptResult({ ...scriptResult, scenes: updated });
+                            }}
+                            className="flex-1 px-2.5 py-1 rounded bg-slate-900 border border-slate-800 text-xs text-cyan-300 font-mono"
+                          />
+                          <button
+                            onClick={() => fetchImagesForScene(idx)}
+                            disabled={fetchingSceneIndex === idx}
+                            className="px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium flex items-center gap-1 transition-colors"
+                          >
+                            {fetchingSceneIndex === idx ? <RefreshCw className="w-3 h-3 animate-spin" /> : <Search className="w-3 h-3" />}
+                            Re-roll
+                          </button>
+                        </div>
+
+                        {/* Candidates Carousel */}
+                        {scene.candidate_images && scene.candidate_images.length > 0 ? (
+                          <div className="flex gap-2 overflow-x-auto pb-1 pt-1 scrollbar-thin">
+                            {scene.candidate_images.map((img) => (
+                              <button
+                                key={img.id}
+                                onClick={() => selectSceneImage(idx, img.fullUrl)}
+                                className={`relative flex-shrink-0 w-12 h-12 rounded-md overflow-hidden border transition-all ${
+                                  scene.scene_image_url === img.fullUrl
+                                    ? 'border-cyan-400 ring-2 ring-cyan-500/40'
+                                    : 'border-slate-800 opacity-60 hover:opacity-100'
+                                }`}
+                              >
+                                {/* eslint-disable-next-line @next/next/no-img-element */}
+                                <img src={img.thumbnailUrl} alt={img.title} className="w-full h-full object-cover" />
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="text-[10px] text-slate-500 italic">No candidates fetched yet</span>
+                        )}
+                      </div>
+
+                      {/* Right: Active Image Preview & Discard Button */}
+                      <div className="sm:col-span-4 flex items-center gap-2">
+                        {scene.scene_image_url ? (
+                          <div className="relative flex-1 h-20 bg-slate-900 rounded-lg overflow-hidden border border-cyan-500/30 p-1 flex items-center justify-center">
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img src={scene.scene_image_url} alt="Scene image" className="max-h-full max-w-full object-contain" />
+                            <button
+                              onClick={() => discardSceneImage(idx)}
+                              title="Discard Image"
+                              className="absolute top-1 right-1 p-1 bg-red-600/80 hover:bg-red-500 text-white rounded shadow text-[10px] transition-colors"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex-1 h-20 bg-slate-900/40 rounded-lg border border-dashed border-slate-800 flex flex-col items-center justify-center p-1 text-[10px] text-slate-500">
+                            No image assigned
+                            <label className="text-[9px] text-cyan-400 hover:underline cursor-pointer mt-1">
+                              Upload PNG
+                              <input
+                                type="file"
+                                accept="image/*"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0];
+                                  if (file) uploadCustomSceneImage(idx, file);
+                                }}
+                              />
+                            </label>
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -651,7 +630,7 @@ export default function ComparisonStudioPage() {
             </section>
           )}
 
-          {/* SECTION 4: Final Video Render Command */}
+          {/* STEP 4: Final Video Render Command */}
           {scriptResult && audioUrl && (
             <section className="bg-gradient-to-r from-cyan-950/40 via-slate-900 to-indigo-950/40 rounded-2xl p-6 border border-cyan-500/30 shadow-2xl space-y-4">
               <div className="flex items-center justify-between">
