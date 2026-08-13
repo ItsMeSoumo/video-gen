@@ -83,6 +83,52 @@ const DENSITY_PRESETS: { id: 'low' | 'medium' | 'high' | 'max'; label: string; b
 
 type ActiveTab = 'create' | 'voiceover' | 'render';
 
+/* ------------------------ Helper Utilities ------------------------ */
+
+function compressImageDataUrl(dataUrl: string, maxDimension = 1280, quality = 0.8): Promise<string> {
+  return new Promise((resolve) => {
+    if (!dataUrl || !dataUrl.startsWith('data:image/') || dataUrl.includes('image/svg+xml') || dataUrl.length < 50000) {
+      resolve(dataUrl);
+      return;
+    }
+
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      let width = img.width;
+      let height = img.height;
+
+      if (width > maxDimension || height > maxDimension) {
+        if (width > height) {
+          height = Math.round((height * maxDimension) / width);
+          width = maxDimension;
+        } else {
+          width = Math.round((width * maxDimension) / height);
+          height = maxDimension;
+        }
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = width;
+      canvas.height = height;
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(dataUrl);
+        return;
+      }
+
+      ctx.drawImage(img, 0, 0, width, height);
+
+      const compressedDataUrl = canvas.toDataURL('image/jpeg', quality);
+      resolve(compressedDataUrl.length < dataUrl.length ? compressedDataUrl : dataUrl);
+    };
+
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 /* ------------------------ Component ------------------------ */
 
 export default function Home() {
@@ -198,8 +244,9 @@ export default function Home() {
   const handleSingleImageUpload = (sceneIdx: number, file: File | undefined) => {
     if (!file || !activeProject) return;
     const reader = new FileReader();
-    reader.onload = (e) => {
-      const base64 = e.target?.result as string;
+    reader.onload = async (e) => {
+      const rawBase64 = e.target?.result as string;
+      const base64 = await compressImageDataUrl(rawBase64, 1280, 0.8);
       setActiveProject((prev: any) => {
         if (!prev) return null;
         const updatedScenes = [...prev.scenes];
@@ -239,11 +286,13 @@ export default function Home() {
       const filePromises = fileList.map((file, idx) => {
         return new Promise<{ id: string; name: string; base64: string }>((resolve) => {
           const reader = new FileReader();
-          reader.onload = (e) => {
+          reader.onload = async (e) => {
+            const rawBase64 = e.target?.result as string;
+            const compressedBase64 = await compressImageDataUrl(rawBase64, 1280, 0.8);
             resolve({
               id: `file_${idx}_${file.name}`,
               name: file.name,
-              base64: e.target?.result as string
+              base64: compressedBase64
             });
           };
           reader.readAsDataURL(file);
@@ -442,9 +491,25 @@ export default function Home() {
     }
 
     setIsRenderingVideo(true);
-    setRenderStatusMessage('Initializing FFmpeg composition pipeline...');
+    setRenderStatusMessage('Optimizing & compressing scene images...');
 
     try {
+      // Downscale and compress all scene images to stay within Vercel's 4.5MB payload limit
+      const compressedScenes = await Promise.all(
+        activeProject.scenes.map(async (scene: any) => {
+          const rawImg = scene.custom_image || scene.image_data_url;
+          if (rawImg && rawImg.startsWith('data:image/')) {
+            const compressed = await compressImageDataUrl(rawImg, 1280, 0.8);
+            return {
+              ...scene,
+              custom_image: compressed,
+              image_data_url: compressed
+            };
+          }
+          return scene;
+        })
+      );
+
       setRenderStatusMessage('Executing FFmpeg 1080p video rendering engine...');
       const response = await fetch('/api/render-video', {
         method: 'POST',
@@ -454,7 +519,7 @@ export default function Home() {
           title: activeProject.title,
           aspect_ratio: aspectRatio,
           audio_base64: voiceoverAudioUrl,
-          scenes: activeProject.scenes,
+          scenes: compressedScenes,
           word_timestamps: wordTimestampsList
         })
       });
